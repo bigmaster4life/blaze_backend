@@ -1,17 +1,14 @@
 from datetime import timedelta
-from unittest.mock import Mock, patch
-import sys
+from unittest.mock import patch
 from django.test import TestCase
 from django.utils import timezone
 from rest_framework.test import APIRequestFactory, force_authenticate
 from users.models import CustomUser
 from .models import DeliveryDriver, DeliveryOffer, DeliveryRequest
 from .serializers import DeliveryRequestCreateSerializer, DeliveryOfferOutSerializer
-with patch.dict(sys.modules, {'notifications.fcm': Mock()}):
-    from .views import DeliveryOfferViewSet, DeliveryRequestViewSet
-    from .services.dispatch import _broadcast_offer_created, create_offers_for_request
-    import importlib
-    dispatch_module = importlib.import_module("Delivery.services.dispatch")
+from .views import DeliveryOfferViewSet, DeliveryRequestViewSet
+from .services import dispatch as dispatch_module
+from .services.dispatch import _broadcast_offer_created, create_offers_for_request
 
 DETAILS = {'kind':'restaurant','merchant_name':'Le Palmier','items':'2 poulets braisés, 1 riz',
            'purchase_mode':'prepaid','reference':'BE-123'}

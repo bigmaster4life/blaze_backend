@@ -82,7 +82,7 @@ class ReceiptList(APIView):
         rows=[]
         for ride in Ride.objects.filter(user=request.user,status='completed').annotate(receipt_total=Coalesce('final_price','price')).filter(Q(customerreceipt__isnull=False)|Q(payments__status='SUCCESS',payments__amount=F('receipt_total'))).distinct().order_by('-pk')[:100]:
             rows.append({'service':'vtc','id':ride.pk,'date':ride.completed_at,'label':ride.dropoff_location})
-        for delivery in DeliveryRequest.objects.filter(user=request.user,is_paid=True,status__in=TERMINAL).order_by('-pk')[:100]:
+        for delivery in DeliveryRequest.objects.filter(user=request.user,business_company__isnull=True,is_paid=True,status__in=TERMINAL).order_by('-pk')[:100]:
             rows.append({'service':'delivery','id':delivery.pk,'date':delivery.updated_at,'label':delivery.dropoff_label})
         response=Response(sorted(rows,key=lambda row:str(row['date']),reverse=True));response['Cache-Control']='no-store, private';return response
 
@@ -93,7 +93,10 @@ class ReceiptView(APIView):
         if service not in ('vtc','delivery'):return Response(status=404)
         with transaction.atomic():
             model=Ride if service=='vtc' else DeliveryRequest
-            job=get_object_or_404(model.objects.select_for_update(),pk=pk,user=request.user)
+            jobs = model.objects.select_for_update()
+            if model is DeliveryRequest:
+                jobs = jobs.filter(business_company__isnull=True)
+            job=get_object_or_404(jobs,pk=pk,user=request.user)
             field='ride' if service=='vtc' else 'delivery'
             receipt=CustomerReceipt.objects.filter(**{field:job}).first()
             if receipt is None:

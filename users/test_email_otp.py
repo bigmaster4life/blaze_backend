@@ -5,6 +5,7 @@ from unittest.mock import patch
 
 from django.core import mail
 from django.test import TestCase, override_settings
+from django.urls import reverse
 from django.utils import timezone
 from rest_framework.test import APIClient
 
@@ -20,13 +21,13 @@ class EmailOTPTests(TestCase):
         self.client = APIClient()
 
     def request_code(self, purpose="signup", email=None):
-        return self.client.post("/auth/request-otp-email/", {"phone_number": self.phone, "email": email or self.email, "purpose": purpose}, format="json")
+        return self.client.post(reverse("request-otp-email"), {"phone_number": self.phone, "email": email or self.email, "purpose": purpose}, format="json")
 
     def code(self):
         return re.search(r"\b\d{6}\b", mail.outbox[-1].body).group()
 
     def verify(self, code=None, email=None):
-        return self.client.post("/auth/verify-signup-email/", {"phone": self.phone, "email": email or self.email, "code": code or self.code()}, format="json")
+        return self.client.post(reverse("verify-signup-email"), {"phone": self.phone, "email": email or self.email, "code": code or self.code()}, format="json")
 
     def account(self, verified=True):
         from .utils import normalize_phone_gabon
@@ -65,7 +66,7 @@ class EmailOTPTests(TestCase):
     def test_reset_changes_password_without_issuing_login_token(self):
         user = self.account()
         self.assertEqual(self.request_code("reset").status_code, 200)
-        response = self.client.post("/auth/verify-otp-email/", {"phone": self.phone, "email": self.email, "code": self.code(), "new_password": "New-password-821!", "confirm_password": "New-password-821!"}, format="json")
+        response = self.client.post(reverse("verify-otp-email"), {"phone": self.phone, "email": self.email, "code": self.code(), "new_password": "New-password-821!", "confirm_password": "New-password-821!"}, format="json")
         self.assertEqual(response.status_code, 200, response.data)
         self.assertNotIn("access", response.data)
         user.refresh_from_db()
@@ -118,7 +119,7 @@ class EmailOTPTests(TestCase):
     def test_reset_password_confirmation_preserves_code(self):
         user = self.account()
         self.request_code("reset")
-        response = self.client.post("/auth/verify-otp-email/", {"phone": self.phone, "email": self.email, "code": self.code(), "new_password": "New-password-821!", "confirm_password": "different"}, format="json")
+        response = self.client.post(reverse("verify-otp-email"), {"phone": self.phone, "email": self.email, "code": self.code(), "new_password": "New-password-821!", "confirm_password": "different"}, format="json")
         self.assertEqual(response.status_code, 400)
         self.assertTrue(EmailChallenge.objects.exists())
         user.refresh_from_db()
@@ -128,16 +129,16 @@ class EmailOTPTests(TestCase):
         self.request_code()
         payload = self.verify().data
         self.client.credentials(HTTP_AUTHORIZATION="Bearer " + payload["access"])
-        response = self.client.post("/set-password/", {"new_password": "New-password-821!", "confirm_password": "New-password-821!"}, format="json")
+        response = self.client.post(reverse("users-set-password"), {"new_password": "New-password-821!", "confirm_password": "New-password-821!"}, format="json")
         self.assertEqual(response.status_code, 200, response.data)
         self.client.credentials()
-        response = self.client.post("/login-phone/", {"phone_number": self.phone, "password": "New-password-821!"}, format="json")
+        response = self.client.post(reverse("login_phone"), {"phone_number": self.phone, "password": "New-password-821!"}, format="json")
         self.assertEqual(response.status_code, 200, response.data)
         self.assertIn("access", response.data)
 
     def test_existing_unverified_account_can_still_login_with_password(self):
         self.account(verified=False)
-        response = self.client.post("/login-phone/", {"phone_number": self.phone, "password": "Old-password-729!"}, format="json")
+        response = self.client.post(reverse("login_phone"), {"phone_number": self.phone, "password": "Old-password-729!"}, format="json")
         self.assertEqual(response.status_code, 200, response.data)
 
     def test_inactive_account_cannot_reset(self):
@@ -145,14 +146,14 @@ class EmailOTPTests(TestCase):
         self.request_code("reset")
         user.is_active = False
         user.save(update_fields=["is_active"])
-        response = self.client.post("/auth/verify-otp-email/", {"phone": self.phone, "email": self.email, "code": self.code(), "new_password": "New-password-821!", "confirm_password": "New-password-821!"}, format="json")
+        response = self.client.post(reverse("verify-otp-email"), {"phone": self.phone, "email": self.email, "code": self.code(), "new_password": "New-password-821!", "confirm_password": "New-password-821!"}, format="json")
         self.assertEqual(response.status_code, 400)
         user.refresh_from_db()
         self.assertTrue(user.check_password("Old-password-729!"))
 
     def test_signup_code_rejected_for_other_phone(self):
         self.request_code()
-        response = self.client.post("/auth/verify-signup-email/", {"phone": "+241074562848", "email": self.email, "code": self.code()}, format="json")
+        response = self.client.post(reverse("verify-signup-email"), {"phone": "+241074562848", "email": self.email, "code": self.code()}, format="json")
         self.assertEqual(response.status_code, 400)
         self.assertFalse(CustomUser.objects.exists())
 

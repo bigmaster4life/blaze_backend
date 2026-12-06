@@ -31,7 +31,10 @@ from analytics.views import AnalyticsViewSet
 from drivers.views import DriverDocsMeView, DriverEarningsSummary
 from notifications.views import RegisterDeviceView
 
+from users.business import BusinessCompanyViewSet
+
 router = DefaultRouter()
+router.register(r"business/companies", BusinessCompanyViewSet, basename="business-company")
 router.register(r'vehicles', VehicleViewSet, basename='vehicles')
 router.register(r'admin/analytics', AnalyticsViewSet, basename='admin-analytics')
 router.register(r"ridevtc/driver-nav/events", DriverNavEventViewSet, basename="ridevtc-driver-nav-events")

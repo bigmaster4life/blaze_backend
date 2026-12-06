@@ -14,12 +14,9 @@ from .views import (
     DeliveryDirectionsView,
 )
 
-from .restaurant_api import RestaurantCatalog, RestaurantAdmin, MenuAdmin, OperatorOrders
+from .restaurant_api import OperatorOrders
 from .receipts import ReceiptView, ReceiptList
 router = DefaultRouter()
-router.register(r'delivery/restaurants',RestaurantCatalog,basename='restaurants')
-router.register(r'delivery/admin/restaurants',RestaurantAdmin,basename='admin-restaurants')
-router.register(r'delivery/admin/menu',MenuAdmin,basename='admin-menu')
 router.register(r'delivery/operator/restaurant-orders',OperatorOrders,basename='restaurant-orders')
 
 # ============================================================

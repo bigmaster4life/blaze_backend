@@ -1,3 +1,4 @@
+from django import forms
 from django.contrib import admin
 from .models import DeliveryDriver, DeliveryZone, DeliveryRequest, DeliveryPaymentAllocation
 
@@ -83,11 +84,25 @@ class DeliveryZoneAdmin(admin.ModelAdmin):
     list_filter = ("is_active",)
 
 
+class DeliveryRequestAdminForm(forms.ModelForm):
+    def clean_vehicle_type(self):
+        vehicle_type = self.cleaned_data["vehicle_type"]
+        if vehicle_type in DeliveryRequest.MANUAL_VEHICLES:
+            raise forms.ValidationError("Utilisez le parcours de demande avec devis.")
+        return vehicle_type
+
+
 @admin.register(DeliveryRequest)
 class DeliveryRequestAdmin(admin.ModelAdmin):
+    form = DeliveryRequestAdminForm
     list_display = ("id", "user", "type", "status", "vehicle_type", "estimated_price", "assigned_driver", "created_at")
     search_fields = ("pickup_label", "dropoff_label", "contact_name", "contact_phone")
     list_filter = ("type", "status", "vehicle_type", "payment_method", "is_paid")
+
+    def get_readonly_fields(self, request, obj=None):
+        if obj is not None and (obj.requires_manual_quote or obj.business_company_id):
+            return [field.name for field in self.model._meta.fields]
+        return ("business_company", "quote_amount", "quote_version", "quote_status", "quote_sent_at", "quote_answered_at")
 
 
 @admin.register(DeliveryPaymentAllocation)
@@ -107,17 +122,7 @@ class DeliveryPaymentAllocationAdmin(admin.ModelAdmin):
 
 
 from .models import Restaurant, RestaurantMenuItem, RestaurantOrder, RestaurantOrderEvent, CustomerReceipt, RestaurantSettlement
-@admin.register(Restaurant)
-class RestaurantAdmin(admin.ModelAdmin):
-    list_display=('name','city','is_active','is_open','periodic_payment')
-    list_filter=('city','is_active','is_open')
-    search_fields=('name',)
-@admin.register(RestaurantMenuItem)
-class MenuAdmin(admin.ModelAdmin):
-    list_display=('name','restaurant','price','is_available')
-    list_filter=('restaurant','is_available')
-    search_fields=('name',)
-@admin.register(RestaurantOrder,RestaurantOrderEvent,CustomerReceipt,RestaurantSettlement)
+@admin.register(Restaurant, RestaurantMenuItem, RestaurantOrder, RestaurantOrderEvent, CustomerReceipt, RestaurantSettlement)
 class ReadonlyRestaurantAdmin(admin.ModelAdmin):
     def get_readonly_fields(self,request,obj=None):return [field.name for field in self.model._meta.fields]
     def has_add_permission(self,request):return False

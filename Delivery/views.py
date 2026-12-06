@@ -1,6 +1,7 @@
 # Delivery/views.py
+from django.shortcuts import get_object_or_404
 from django.db import transaction
-from django.db.models import Q
+from django.db.models import Exists, OuterRef, Q
 from django.templatetags.static import static
 from django.core.mail import EmailMultiAlternatives
 from django.utils import timezone
@@ -16,6 +17,8 @@ import re
 from .models import DeliveryRequest, DeliveryOffer, DeliveryDriver
 from .serializers import (
     DeliveryRequestCreateSerializer,
+    SendManualQuoteSerializer,
+    AnswerManualQuoteSerializer,
     DeliveryRequestOutSerializer,
     DeliveryOfferOutSerializer,
     DeliveryDriverProfileSerializer,
@@ -286,6 +289,14 @@ class DeliveryDriverViewSet(viewsets.ViewSet):
 
             from .services.cash import confirm_change
             confirm_change(req, request.data.get('change_returned'))
+            if req.business_company_id:
+                from .services.handover import verify
+                from .services.business_billing import lock_company_billing
+
+                lock_company_billing(req)
+                error = verify(req, delivery_driver, request.data.get("handover_code"))
+                if error:
+                    return Response({"detail": error}, status=400)
             delivery_driver = DeliveryDriver.objects.select_for_update().get(pk=delivery_driver.pk)
             req.status = DeliveryRequest.STATUS_DELIVERED
             req.final_price = req.final_price or req.estimated_price
@@ -327,6 +338,10 @@ class DeliveryDriverViewSet(viewsets.ViewSet):
             expected = delivery_fee + (food.food_total if food else 0)
             if request.data.get('received') is not True or amount(request.data.get('amount')) != expected:
                 return Response({'detail': 'Confirmez le montant exact reçu en espèces (repas inclus pour une commande restaurant Be).'}, status=400)
+            if req.business_company_id:
+                from .services.business_billing import lock_company_billing
+
+                lock_company_billing(req)
             driver = DeliveryDriver.objects.select_for_update().get(pk=driver.pk)
             req.is_paid = True
             req.cash_received_at = timezone.now()
@@ -419,10 +434,36 @@ class DeliveryRequestViewSet(mixins.CreateModelMixin,
         return Response(issue_quote(serializer.validated_data, request.user))
 
     def get_queryset(self):
-        qs=DeliveryRequest.objects.filter(user=self.request.user).select_related('restaurant_order').order_by('-id')
+        from users.models import BusinessMembership
+
+        user = self.request.user
+        membership = BusinessMembership.objects.filter(
+            company_id=OuterRef("business_company_id"), user=user, active=True,
+        )
+        qs = DeliveryRequest.objects.alias(company_access=Exists(membership)).filter(
+            Q(user=user, business_company__isnull=True) | Q(company_access=True)
+        ).select_related("restaurant_order", "handover").order_by("-id")
+        if self.action == "list":
+            company_id = self.request.query_params.get("business_company")
+            if company_id is None:
+                qs = qs.filter(business_company__isnull=True)
+            elif company_id.isascii() and company_id.isdecimal() and len(company_id) <= 18:
+                qs = qs.filter(business_company_id=int(company_id), company_access=True)
+            else:
+                qs = qs.none()
         if self.request.query_params.get('restaurant')=='1':
             qs=qs.filter(restaurant_order__isnull=False)
+        if self.request.query_params.get('manual_quote') == '1':
+            qs = qs.filter(vehicle_type__in=DeliveryRequest.MANUAL_VEHICLES)
         return qs
+
+    def paginate_queryset(self, queryset):
+        if self.action == "list" and "business_company" in self.request.query_params:
+            from users.staff import UserDirectoryPagination
+
+            if self.paginator is None:
+                self._paginator = UserDirectoryPagination()
+        return super().paginate_queryset(queryset)
 
     def get_serializer_class(self):
         if self.action == "create":
@@ -458,12 +499,51 @@ class DeliveryRequestViewSet(mixins.CreateModelMixin,
         req.refresh_from_db()
         return Response(DeliveryRequestOutSerializer(req).data)
     
+    @action(detail=True, methods=["post"], url_path="answer-quote")
+    @transaction.atomic
+    def answer_quote(self, request, pk=None):
+        serializer = AnswerManualQuoteSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+        delivery = get_object_or_404(
+            self.get_queryset().select_for_update(of=("self",)), pk=pk
+        )
+        if not delivery.requires_manual_quote or delivery.quote_version != data["version"]:
+            return Response({"detail": "Ce devis n’est plus disponible. Actualisez la livraison."}, status=409)
+        if delivery.quote_status == data["decision"]:
+            return Response(DeliveryRequestOutSerializer(delivery).data)
+        if (delivery.status != DeliveryRequest.STATUS_OPERATOR_REQUIRED
+                or delivery.assigned_driver_id or delivery.quote_status != DeliveryRequest.QuoteStatus.SENT):
+            return Response({"detail": "Ce devis ne peut plus recevoir de réponse."}, status=409)
+        delivery.quote_status = data["decision"]
+        delivery.quote_answered_at = timezone.now()
+        if delivery.quote_status == DeliveryRequest.QuoteStatus.ACCEPTED:
+            delivery.estimated_price = delivery.final_price = delivery.quote_amount
+        delivery.save(update_fields=[
+            "quote_status", "quote_answered_at", "estimated_price", "final_price", "updated_at",
+        ])
+        publish_delivery_status(delivery, push=False)
+        return Response(DeliveryRequestOutSerializer(delivery).data)
+
+    @action(detail=True, methods=["post"], url_path="handover-code")
+    @transaction.atomic
+    def handover_code(self, request, pk=None):
+        from .services.handover import issue
+
+        delivery = get_object_or_404(self.get_queryset().select_for_update(of=("self",)), pk=pk)
+        if not delivery.business_company_id or delivery.status != DeliveryRequest.STATUS_PICKED_UP:
+            return Response({"detail": "Le code est disponible après le retrait de la livraison professionnelle."}, status=409)
+        if delivery.assigned_driver_id and delivery.assigned_driver.user_id == request.user.pk:
+            return Response({"detail": "Un autre membre de l’entreprise doit transmettre le code."}, status=403)
+        response = Response(issue(delivery))
+        response["Cache-Control"] = "no-store"
+        return response
+
     @transaction.atomic
     @action(detail=True, methods=["post"])
     def cancel(self, request, pk=None):
         from analytics.cancellations import parse_reason, record_cancellation
-        from django.shortcuts import get_object_or_404
-        req = get_object_or_404(self.get_queryset().select_for_update(), pk=pk)
+        req = get_object_or_404(self.get_queryset().select_for_update(of=("self",)), pk=pk)
         if req.status == DeliveryRequest.STATUS_CANCELLED:
             return Response({"ok": True, "status": req.status})
         if req.status not in ['pending','searching','operator_required','assigned']:
@@ -593,7 +673,7 @@ class DeliveryOfferViewSet(mixins.ListModelMixin,
                 expire_offers_and_request_if_needed(req)
                 return Response({"detail": "Offer expired."}, status=status.HTTP_400_BAD_REQUEST)
 
-            if req.status != DeliveryRequest.STATUS_SEARCHING:
+            if req.requires_manual_quote or req.status != DeliveryRequest.STATUS_SEARCHING:
                 return Response(
                     {"detail": f"Request not searchable ({req.status})."},
                     status=status.HTTP_400_BAD_REQUEST,
@@ -704,51 +784,97 @@ class OperatorDeliveryQueueViewSet(mixins.ListModelMixin,
         obj.save(update_fields=["operator_note", "operator_handled_at", "updated_at"])
         return Response({"ok": True})
 
+    @action(detail=True, methods=["post"], url_path="send-quote")
+    @transaction.atomic
+    def send_quote(self, request, pk=None):
+        serializer = SendManualQuoteSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+        delivery = get_object_or_404(DeliveryRequest.objects.select_for_update(), pk=pk)
+        if (not delivery.requires_manual_quote or delivery.status != DeliveryRequest.STATUS_OPERATOR_REQUIRED
+                or delivery.assigned_driver_id or delivery.quote_status == DeliveryRequest.QuoteStatus.ACCEPTED):
+            return Response({"detail": "Cette livraison ne peut plus recevoir de devis."}, status=409)
+        if delivery.quote_version != data["version"]:
+            return Response({"detail": "Le devis a changé. Actualisez la demande."}, status=409)
+        delivery.quote_version += 1
+        delivery.quote_amount = data["amount"]
+        delivery.quote_status = DeliveryRequest.QuoteStatus.SENT
+        delivery.quote_sent_at = timezone.now()
+        delivery.quote_answered_at = None
+        delivery.save(update_fields=[
+            "quote_version", "quote_amount", "quote_status", "quote_sent_at", "quote_answered_at", "updated_at",
+        ])
+        publish_delivery_status(delivery, notification_status="quote_sent")
+        return Response(DeliveryRequestOutSerializer(delivery).data)
+
+    def eligible_drivers(self, delivery):
+        return DeliveryDriver.objects.filter(
+            vehicle_type=delivery.vehicle_type, is_active=True, is_available=True,
+            is_verified=True, onboarding_completed=True, is_blocked=False, user__is_active=True,
+        )
+
+    @action(detail=True, methods=["get"], url_path="eligible-drivers")
+    def list_eligible_drivers(self, request, pk=None):
+        delivery = self.get_object()
+        if (not delivery.requires_manual_quote or delivery.status != DeliveryRequest.STATUS_OPERATOR_REQUIRED
+                or delivery.quote_status != DeliveryRequest.QuoteStatus.ACCEPTED):
+            return Response({"detail": "Le client doit accepter le devis avant l’affectation."}, status=409)
+        drivers = self.eligible_drivers(delivery).order_by("full_name", "pk")
+        return Response(list(drivers.values("id", "full_name", "city")))
+
     @action(detail=True, methods=["post"])
+    @transaction.atomic
     def assign_driver(self, request, pk=None):
-        obj = self.get_object()
-        delivery_driver_id = request.data.get("driver_id")
+        from rest_framework import serializers
 
-        if not delivery_driver_id:
-            return Response({"error": "driver_id requis"}, status=status.HTTP_400_BAD_REQUEST)
+        driver_id = serializers.IntegerField(min_value=1, max_value=9223372036854775807)
+        driver_id = driver_id.run_validation(request.data.get("driver_id"))
+        delivery = get_object_or_404(DeliveryRequest.objects.select_for_update(), pk=pk)
+        if delivery.status == DeliveryRequest.STATUS_ASSIGNED and delivery.assigned_driver_id == driver_id:
+            return Response({"ok": True, "assigned_driver": driver_id})
+        if delivery.assigned_driver_id or delivery.status not in (
+            DeliveryRequest.STATUS_OPERATOR_REQUIRED, DeliveryRequest.STATUS_FAILED,
+        ):
+            return Response({"detail": "Cette livraison ne peut plus être affectée."}, status=409)
+        if delivery.requires_manual_quote:
+            if (delivery.status != DeliveryRequest.STATUS_OPERATOR_REQUIRED
+                    or delivery.quote_status != DeliveryRequest.QuoteStatus.ACCEPTED
+                    or not delivery.quote_amount or delivery.final_price != delivery.quote_amount):
+                return Response({"detail": "Le client doit accepter le devis avant l’affectation."}, status=409)
+            drivers = self.eligible_drivers(delivery)
+        else:
+            drivers = DeliveryDriver.objects.filter(is_active=True, is_available=True)
 
-        try:
-            delivery_driver = DeliveryDriver.objects.get(id=delivery_driver_id, is_active=True)
-        except DeliveryDriver.DoesNotExist:
-            return Response({"error": "Livreur introuvable"}, status=status.HTTP_404_NOT_FOUND)
+        from .restaurant_api import food_order
+        food = food_order(delivery)
+        if food and food.state != "ready":
+            return Response({"detail": "Le restaurant doit avoir confirmé que la commande est prête."}, status=409)
 
-        with transaction.atomic():
-            obj = DeliveryRequest.objects.select_for_update().get(pk=obj.pk)
-            delivery_driver = DeliveryDriver.objects.select_for_update().get(pk=delivery_driver.pk)
+        driver = drivers.select_for_update(of=("self",)).filter(pk=driver_id).first()
+        if not driver:
+            return Response({"detail": "Livreur indisponible ou non habilité pour ce véhicule."}, status=409)
 
-            from .restaurant_api import food_order
-            food=food_order(obj)
-            if food and food.state!='ready':
-                return Response({'detail':'Le restaurant doit avoir confirmé que la commande est prête.'},status=409)
-            if not delivery_driver.is_available:
-                return Response({"error": "Livreur indisponible"}, status=status.HTTP_409_CONFLICT)
+        delivery.assigned_driver = driver
+        delivery.status = DeliveryRequest.STATUS_ASSIGNED
+        delivery.assigned_by_operator = True
+        delivery.operator_handled_at = timezone.now()
+        delivery.save(update_fields=[
+            "assigned_driver", "status", "assigned_by_operator", "operator_handled_at", "updated_at",
+        ])
+        driver.is_available = False
+        driver.save(update_fields=["is_available", "updated_at"])
+        publish_delivery_status(delivery)
+        if driver.user_id:
+            from .services.dispatch import _ws_send_group
+            from .utils.rooms import delivery_driver_room
+            transaction.on_commit(lambda: _ws_send_group(
+                delivery_driver_room(driver.user_id),
+                "delivery.request.update",
+                {"request_id": delivery.pk, "status": delivery.status, "assigned_driver_id": driver.pk},
+            ), robust=True)
+        return Response({"ok": True, "assigned_driver": driver.id})
 
-            obj.assigned_driver = delivery_driver
-            obj.status = DeliveryRequest.STATUS_ASSIGNED
-            obj.assigned_by_operator = True
-            obj.operator_handled_at = timezone.now()
-            obj.save(update_fields=[
-                "assigned_driver",
-                "status",
-                "assigned_by_operator",
-                "operator_handled_at",
-                "updated_at"
-            ])
 
-            delivery_driver.is_available = False
-            delivery_driver.save(update_fields=["is_available", "updated_at"])
-        try:
-            notify_client_update(obj.user, "delivery", obj.id, obj.status)
-        except Exception :
-            pass  # ne bloque pas l’opération principale
-
-        return Response({"ok": True, "assigned_driver": delivery_driver.id})
-    
 class DeliveryDriverFCMTokenView(APIView):
     permission_classes = [IsAuthenticated, IsDeliveryDriver]
 
@@ -766,7 +892,7 @@ class DeliveryDriverFCMTokenView(APIView):
         return Response({"ok": True})
 
 class DeliveryDriverCreateView(APIView):
-    permission_classes = [AllowAny]  # à sécuriser plus tard
+    permission_classes = [IsAuthenticated, IsStaffOrAdmin]
 
     def post(self, request):
         serializer = DeliveryDriverCreateSerializer(data=request.data)

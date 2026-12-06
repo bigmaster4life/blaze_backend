@@ -1,6 +1,7 @@
 # Delivery/serializers.py
 from rest_framework import serializers
-from .models import DeliveryRequest, DeliveryDriver, DeliveryOffer
+from .models import BusinessHandover, DeliveryRequest, DeliveryDriver, DeliveryOffer
+from users.models import BusinessCompany
 from Delivery.utils.phone import normalize_gabon_phone
 
 from django.db import transaction
@@ -17,12 +18,16 @@ class DeliveryOrderDetailsSerializer(serializers.Serializer):
     funding_mode = serializers.ChoiceField(choices=['client_funded', 'driver_advance'], required=False, default='client_funded')
     kind = serializers.ChoiceField(choices=['restaurant', 'shopping'])
     merchant_name = serializers.CharField(max_length=160)
-    items = serializers.CharField(max_length=4000)
+    items = serializers.CharField(max_length=4000, required=False)
     purchase_mode = serializers.ChoiceField(choices=['prepaid', 'buy_for_me'])
     budget = serializers.IntegerField(min_value=1, max_value=1000000, required=False, allow_null=True)
     reference = serializers.CharField(max_length=100, required=False, allow_blank=True, default='')
 
     def validate(self, attrs):
+        if attrs['kind'] == 'restaurant' and attrs['purchase_mode'] != 'prepaid':
+            raise serializers.ValidationError({'purchase_mode': 'Commandez et payez le repas auprès du restaurant avant de demander son transport.'})
+        if attrs['kind'] == 'shopping' and not attrs.get('items'):
+            raise serializers.ValidationError({'items': 'Précisez les articles à livrer.'})
         if attrs['purchase_mode'] == 'buy_for_me' and not attrs.get('budget'):
             raise serializers.ValidationError({'budget': 'Précisez le budget maximal des achats.'})
         if attrs['purchase_mode'] == 'prepaid':
@@ -32,10 +37,18 @@ class DeliveryOrderDetailsSerializer(serializers.Serializer):
 
 
 class DeliveryRequestCreateSerializer(serializers.ModelSerializer):
-    from .restaurant_api import CartLine
-    restaurant_id = serializers.IntegerField(min_value=1, required=False, write_only=True)
-    cart = CartLine(many=True, required=False, write_only=True)
-    checkout_id = serializers.UUIDField(required=False, write_only=True)
+    business_company = serializers.PrimaryKeyRelatedField(
+        queryset=BusinessCompany.objects.none(), required=False,
+    )
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        request = self.context.get("request")
+        if request is not None and request.user.is_authenticated:
+            self.fields["business_company"].queryset = BusinessCompany.objects.filter(
+                memberships__user=request.user, memberships__active=True,
+            )
+
     payment_timing = serializers.ChoiceField(choices=['on_delivery', 'now'], default='on_delivery', write_only=True)
 
     quote_token = serializers.CharField(required=False, write_only=True)
@@ -45,7 +58,7 @@ class DeliveryRequestCreateSerializer(serializers.ModelSerializer):
     class Meta:
         model = DeliveryRequest
         fields = [
-            "id", "payment_method", "payment_payer", "quote_token", "restaurant_id", "cart", "checkout_id", "payment_timing",
+            "id", "payment_method", "payment_payer", "quote_token", "payment_timing", "business_company",
             "type",
             "vehicle_type",
 
@@ -63,15 +76,8 @@ class DeliveryRequestCreateSerializer(serializers.ModelSerializer):
         timing = attrs.pop('payment_timing', 'on_delivery')
         if timing != 'on_delivery':
             raise serializers.ValidationError({'payment_timing':'Les paiements à la commande ne sont pas encore activés. Aucun montant n’a été débité.'})
-        if attrs.get('restaurant_id'):
-            from .restaurant_api import canonical_cart
-            if attrs.get('type') != 'food' or attrs.get('vehicle_type') == 'van' or not attrs.get('checkout_id'):
-                raise serializers.ValidationError('Une commande restaurant exige le type nourriture, moto/voiture et une référence de commande.')
-            restaurant, lines, total = canonical_cart(attrs['restaurant_id'], attrs.get('cart', []))
-            attrs.update(pickup_label=restaurant.address, pickup_lat=restaurant.latitude, pickup_lng=restaurant.longitude, pickup_zone=restaurant.city, payment_payer='recipient')
-            attrs['order_details']={'kind':'restaurant','merchant_name':restaurant.name,'items':'\n'.join(f"{line['quantity']} × {line['name']}" for line in lines),'purchase_mode':'prepaid','reference':'Commande gérée par Be','restaurant_id':restaurant.pk,'menu_lines':lines,'food_total':total,'managed_by_be':True}
-        elif attrs.get('cart') or attrs.get('checkout_id'):
-            raise serializers.ValidationError('Choisissez un restaurant pour ce panier.')
+        if {'restaurant_id', 'cart', 'checkout_id'}.intersection(self.initial_data):
+            raise serializers.ValidationError({'detail': 'La commande de repas via Be est fermée. Demandez le transport d’un repas déjà commandé.'})
         vehicle_type = attrs.get("vehicle_type")
         if attrs.get("order_details") and attrs.get("type", "package") != "food":
             raise serializers.ValidationError({"order_details": "Ces détails concernent les repas et les courses."})
@@ -109,21 +115,12 @@ class DeliveryRequestCreateSerializer(serializers.ModelSerializer):
 
     @transaction.atomic
     def create(self, validated_data):
-        from .models import RestaurantOrder, Restaurant
-        from .restaurant_api import checkout_fingerprint
         user = self.context["request"].user
-        restaurant_id=validated_data.pop('restaurant_id',None)
-        validated_data.pop('cart',None)
-        checkout_id=validated_data.pop('checkout_id',None)
-        fingerprint=checkout_fingerprint(validated_data)
-        if restaurant_id:
-            # Serialise retries from this account before checking the unique checkout key.
-            User.objects.select_for_update().get(pk=user.pk)
-            previous=RestaurantOrder.objects.filter(checkout_id=checkout_id).first()
-            if previous:
-                if previous.request.user_id != user.pk or previous.cart_fingerprint != fingerprint:
-                    raise serializers.ValidationError('Référence de commande déjà utilisée avec des détails différents.')
-                return previous.request
+        company = validated_data.get("business_company")
+        if company is not None:
+            company = BusinessCompany.objects.select_for_update().get(pk=company.pk)
+            if not company.memberships.filter(user=user, active=True).exists():
+                raise serializers.ValidationError({"detail": "Votre accès à cette entreprise a été retiré."})
         quote = validated_data.pop('_quote', None)
         if quote:
             validated_data['distance_km'] = quote['distance_km']
@@ -137,12 +134,7 @@ class DeliveryRequestCreateSerializer(serializers.ModelSerializer):
 
         req = DeliveryRequest.objects.create(user=user, **validated_data)
 
-        if restaurant_id:
-            req.status = DeliveryRequest.STATUS_OPERATOR_REQUIRED
-            req.estimated_price = req.compute_estimated_price()
-            details=req.order_details
-            RestaurantOrder.objects.create(request=req, restaurant_id=restaurant_id, checkout_id=checkout_id, cart_fingerprint=fingerprint, restaurant_name=details['merchant_name'], lines=details['menu_lines'], food_total=details['food_total'])
-        elif req.vehicle_type == DeliveryDriver.VEHICLE_VAN:
+        if req.requires_manual_quote:
             req.status = DeliveryRequest.STATUS_OPERATOR_REQUIRED
             req.estimated_price = 0
         else:
@@ -153,7 +145,29 @@ class DeliveryRequestCreateSerializer(serializers.ModelSerializer):
         return req
 
 
+class SendManualQuoteSerializer(serializers.Serializer):
+    amount = serializers.IntegerField(min_value=1, max_value=1000000)
+    version = serializers.IntegerField(min_value=0, max_value=2147483646)
+
+
+class AnswerManualQuoteSerializer(serializers.Serializer):
+    version = serializers.IntegerField(min_value=1, max_value=2147483647)
+    decision = serializers.ChoiceField(choices=[
+        DeliveryRequest.QuoteStatus.ACCEPTED, DeliveryRequest.QuoteStatus.REFUSED,
+    ])
+
+
 class DeliveryRequestOutSerializer(serializers.ModelSerializer):
+    handover_verified_at = serializers.SerializerMethodField()
+
+    def get_handover_verified_at(self, obj):
+        if obj.business_company_id:
+            try:
+                return obj.handover.verified_at
+            except BusinessHandover.DoesNotExist:
+                pass
+        return None
+
     restaurant_order = serializers.SerializerMethodField()
     def get_restaurant_order(self,obj):
         from .restaurant_api import food_order,public_order

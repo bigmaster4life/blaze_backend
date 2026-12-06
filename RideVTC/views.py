@@ -150,6 +150,15 @@ class RideViewSet(viewsets.ModelViewSet):
     queryset = Ride.objects.all().order_by("-id")
     permission_classes = [permissions.IsAuthenticated]
 
+    def get_queryset(self):
+        user = self.request.user       
+        raw_type = (getattr(user, "user_type", "") or "").lower()
+
+        if raw_type in ("chauffeur", "driver"):
+            return Ride.objects.filter(driver=user).order_by("-requested_at")
+        
+        return Ride.objects.filter(user=user).order_by("-requested_at")
+
     def _pause_seconds_now(ride):
         """Retourne le total cumulé + la tranche en cours (si pause active)."""
         total = ride.total_pause_seconds or 0

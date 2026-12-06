@@ -168,7 +168,7 @@ def payload_client_status_update(object_type: str, object_id: int, status: str):
     }
 
     if object_type == 'delivery':
-        body = {'assigned': 'Un livreur a accepté votre commande.', 'picked_up': 'Votre commande a été récupérée et est en route.', 'delivered': 'Votre commande a été livrée.', 'cancelled': 'Votre livraison a été annulée.', 'no_driver': 'Aucun livreur disponible à proximité du retrait.'}.get(status, 'Votre livraison a été mise à jour.')
+        body = {'quote_sent': 'Votre devis de livraison est disponible dans Mes livraisons.', 'assigned': 'Un livreur a accepté votre commande.', 'picked_up': 'Votre commande a été récupérée et est en route.', 'delivered': 'Votre commande a été livrée.', 'cancelled': 'Votre livraison a été annulée.', 'no_driver': 'Aucun livreur disponible à proximité du retrait.'}.get(status, 'Votre livraison a été mise à jour.')
         payload['notification'] = {'title': 'Votre livraison Be', 'body': body}
         payload['data'].update(title='Votre livraison Be', body=body)
         payload['android']['notification'] = {'sound': 'default', 'tag': f'delivery_status_{object_id}'}

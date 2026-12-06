@@ -52,7 +52,6 @@ INSTALLED_APPS = [
     'django.contrib.sessions',
     'django.contrib.messages',
     'django.contrib.staticfiles',
-    'django_extensions',
     'rest_framework',
     'rest_framework.authtoken',
     'corsheaders',
@@ -192,7 +191,7 @@ AUTHENTICATION_BACKENDS = [
     'django.contrib.auth.backends.ModelBackend',
 ]
 
-CORS_ALLOW_ALL_ORIGINS = True
+CORS_ALLOW_ALL_ORIGINS = False
 
 CORS_ALLOW_METHODS = [
     "DELETE",
@@ -206,13 +205,14 @@ CORS_ALLOW_METHODS = [
 CORS_ALLOWED_ORIGINS = env.list(
     "CORS_ALLOWED_ORIGINS",
     default=[
-        "http://localhost:3000",
-        "http://127.0.0.1:3000",
-        "http://192.168.1.161:3000",
         "https://blaze-frontend-indol.vercel.app",
         "https://be.blazepro.org",
         "https://blazepro.org",
-    ],
+    ] + ([
+        "http://localhost:3000",
+        "http://127.0.0.1:3000",
+        "http://192.168.1.161:3000",
+    ] if DEBUG else []),
 )
 
 CORS_ALLOW_CREDENTIALS = True
@@ -232,9 +232,6 @@ CORS_ALLOW_HEADERS = [
 CSRF_TRUSTED_ORIGINS = env.list(
     "CSRF_TRUSTED_ORIGINS",
     default=[
-        "http://localhost:3000",
-        "http://127.0.0.1:3000",
-        "http://192.168.1.161:3000",
         "https://blaze-frontend-indol.vercel.app",
         "https://be.blazepro.org",
     ],

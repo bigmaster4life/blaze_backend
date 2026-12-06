@@ -111,6 +111,10 @@ def _broadcast_request_status_to_client(req: DeliveryRequest) -> None:
 
         if not user_id:
             return
+        if getattr(req, "business_company_id", None) and not req.business_company.memberships.filter(
+            user_id=user_id, active=True,
+        ).exists():
+            return
 
         payload = {
             "request_id": req.id,
@@ -130,13 +134,16 @@ def _broadcast_request_status_to_client(req: DeliveryRequest) -> None:
         logger.warning("[DELIVERY][WS] _broadcast_request_status_to_client error req=%s err=%s", getattr(req, "id", None), e)
 
 
-def publish_delivery_status(req, *, push=True):
+def publish_delivery_status(req, *, push=True, notification_status=None):
     """Publish committed state immediately; Firebase network I/O runs separately."""
     def publish():
         _broadcast_request_status_to_client(req)
         if push:
             from notifications.delivery_tasks import submit_delivery_status
-            submit_delivery_status(req.id, req.status)
+            if notification_status == "quote_sent":
+                submit_delivery_status(req.id, req.status, quote_version=req.quote_version)
+            else:
+                submit_delivery_status(req.id, req.status)
     transaction.on_commit(publish)
 
 
@@ -166,7 +173,7 @@ def create_offers_for_request(req: DeliveryRequest) -> int:
     attribute; unknown positions cannot establish proximity and receive no offer.
     """
     # VAN = opérateur humain
-    if req.vehicle_type == DeliveryDriver.VEHICLE_VAN:
+    if req.requires_manual_quote:
         logger.info("[DELIVERY][DISPATCH] req=%s van_service -> no auto dispatch", req.id)
         return 0
 
@@ -328,7 +335,7 @@ def accept_delivery_offer(offer_id: int, user, accept_purchase_advance=False):
         expire_offers_and_request_if_needed(req)
         return {"ok": False, "detail": "Offer expired."}, 400
 
-    if req.status != DeliveryRequest.STATUS_SEARCHING:
+    if req.requires_manual_quote or req.status != DeliveryRequest.STATUS_SEARCHING:
         return {"ok": False, "detail": f"Request not searchable ({req.status})."}, 400
 
     if req.assigned_driver_id is not None:

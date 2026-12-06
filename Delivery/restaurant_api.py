@@ -1,111 +1,15 @@
-"""Restaurant catalogue and operator workflow. No provider debit is simulated."""
-import hashlib
-import json
-import math
+"""Operator workflow for historical restaurant orders."""
 import logging
 from decimal import Decimal
 from django.db import transaction
-from django.db.models import Q
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from rest_framework import serializers, viewsets, mixins
 from rest_framework.decorators import action
 from rest_framework.exceptions import ValidationError
-from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from blaze_backend.supervision import CanSupervise
-from .models import Restaurant, RestaurantMenuItem, RestaurantOrder, RestaurantOrderEvent, RestaurantSettlement, DeliveryRequest
-
-
-def validate_photo(value):
-    if value and (value.size > 5 * 1024 * 1024 or getattr(value.image, 'format', '') not in ('JPEG', 'PNG', 'WEBP')):
-        raise ValidationError('Photo JPG, PNG ou WebP de 5 Mo maximum.')
-    return value
-
-
-class RestaurantSerializer(serializers.ModelSerializer):
-    validate_photo = staticmethod(validate_photo)
-    class Meta:
-        model = Restaurant
-        fields = ('id','name','city','address','latitude','longitude','phone','photo','is_active','is_open','periodic_payment','settlement_terms')
-    def validate(self, attrs):
-        for key, limit in [('latitude',90),('longitude',180)]:
-            value = attrs.get(key, getattr(self.instance,key,None))
-            if value is None or not math.isfinite(value) or abs(value) > limit:
-                raise ValidationError({key:'Position invalide.'})
-        if attrs.get('periodic_payment',getattr(self.instance,'periodic_payment',False)) and not attrs.get('settlement_terms',getattr(self.instance,'settlement_terms','')).strip():
-            raise ValidationError({'settlement_terms':'Précisez les modalités convenues avec le restaurant.'})
-        return attrs
-
-
-class PublicRestaurantSerializer(RestaurantSerializer):
-    class Meta(RestaurantSerializer.Meta):
-        fields = ('id','name','city','address','latitude','longitude','photo','is_open')
-
-
-class MenuSerializer(serializers.ModelSerializer):
-    price = serializers.IntegerField(min_value=1,max_value=1000000)
-    validate_photo = staticmethod(validate_photo)
-    class Meta:
-        model = RestaurantMenuItem
-        fields = ('id','restaurant','name','description','category','price','photo','is_available')
-
-
-class RestaurantCatalog(viewsets.ReadOnlyModelViewSet):
-    permission_classes = (IsAuthenticated,)
-    serializer_class = PublicRestaurantSerializer
-    pagination_class = None
-    def get_queryset(self):
-        qs = Restaurant.objects.filter(is_active=True).order_by('name','pk')
-        if self.request.query_params.get('city'):
-            qs = qs.filter(city=self.request.query_params['city'])
-        return qs
-    @action(detail=True,methods=['get'])
-    def menu(self,request,pk=None):
-        restaurant = self.get_object()
-        return Response(MenuSerializer(restaurant.menu.filter(is_available=True).order_by('category','name'),many=True,context={'request':request}).data)
-
-
-class RestaurantAdmin(viewsets.ModelViewSet):
-    permission_classes = (CanSupervise,)
-    serializer_class = RestaurantSerializer
-    queryset = Restaurant.objects.order_by('name','pk')
-    http_method_names = ['get','post','patch','head','options']
-    pagination_class = None
-
-
-class MenuAdmin(viewsets.ModelViewSet):
-    permission_classes = (CanSupervise,)
-    serializer_class = MenuSerializer
-    http_method_names = ['get','post','patch','head','options']
-    pagination_class = None
-    def get_queryset(self):
-        qs=RestaurantMenuItem.objects.order_by('restaurant','category','name')
-        if self.request.query_params.get('restaurant'):
-            qs=qs.filter(restaurant_id=self.request.query_params['restaurant'])
-        return qs
-
-
-class CartLine(serializers.Serializer):
-    item_id=serializers.IntegerField(min_value=1)
-    quantity=serializers.IntegerField(min_value=1,max_value=20)
-
-
-def canonical_cart(restaurant_id, cart):
-    restaurant=get_object_or_404(Restaurant,is_active=True,is_open=True,pk=restaurant_id)
-    if not cart or len(cart)>30:
-        raise ValidationError({'cart':'Choisissez entre 1 et 30 plats.'})
-    ids=[line['item_id'] for line in cart]
-    if len(set(ids))!=len(ids):
-        raise ValidationError({'cart':'Un plat ne doit figurer qu’une fois ; utilisez la quantité.'})
-    items={item.pk:item for item in restaurant.menu.filter(pk__in=ids,is_available=True)}
-    if len(items)!=len(ids):
-        raise ValidationError({'cart':'Un plat est indisponible ou appartient à un autre restaurant.'})
-    lines=[{'item_id':line['item_id'],'name':items[line['item_id']].name,'quantity':line['quantity'],'unit_price':items[line['item_id']].price} for line in sorted(cart,key=lambda row:row['item_id'])]
-    total=sum(row['quantity']*row['unit_price'] for row in lines)
-    if total<1 or total>1000000:
-        raise ValidationError({'cart':'Le total des repas doit être compris entre 1 et 1 000 000 FCFA.'})
-    return restaurant,lines,total
+from .models import Restaurant, RestaurantOrder, RestaurantOrderEvent, RestaurantSettlement, DeliveryRequest
 
 
 def public_order(order):
@@ -115,11 +19,6 @@ def public_order(order):
 def food_order(req):
     try: return req.restaurant_order
     except RestaurantOrder.DoesNotExist: return None
-
-
-def checkout_fingerprint(data):
-    keys=('type','vehicle_type','pickup_zone','dropoff_zone','pickup_label','pickup_lat','pickup_lng','dropoff_label','dropoff_lat','dropoff_lng','contact_name','contact_phone','note','order_details')
-    return hashlib.sha256(json.dumps({k:data.get(k) for k in keys},sort_keys=True,default=str).encode()).hexdigest()
 
 
 class OperatorOrderSerializer(serializers.ModelSerializer):
@@ -169,6 +68,13 @@ class OperatorOrders(mixins.ListModelMixin,mixins.RetrieveModelMixin,viewsets.Ge
             qs=qs.filter(restaurant_id=field.run_validation(self.request.query_params['restaurant']))
         if self.request.query_params.get('unsettled')=='1':qs=qs.filter(funding='contract_due',restaurant_paid_at__isnull=True).exclude(request__status__in=['cancelled','failed'])
         return qs
+
+    @action(detail=False, methods=['get'])
+    def restaurants(self, request):
+        restaurants = Restaurant.objects.filter(
+            pk__in=RestaurantOrder.objects.values('restaurant_id')
+        ).order_by('name', 'pk').values('id', 'name')
+        return Response(list(restaurants))
 
     @action(detail=False,methods=['get'])
     def balances(self,request):

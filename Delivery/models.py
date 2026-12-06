@@ -18,10 +18,12 @@ class DeliveryDriver(models.Model):
     VEHICLE_MOTO = "moto"
     VEHICLE_CAR = "car"
     VEHICLE_VAN = "van"
+    VEHICLE_BOAT = "boat"
     VEHICLE_CHOICES = (
         (VEHICLE_MOTO, "Moto"),
         (VEHICLE_CAR, "Voiture"),
         (VEHICLE_VAN, "Van"),
+        (VEHICLE_BOAT, "Bateau"),
     )
 
     user = models.OneToOneField(
@@ -155,7 +157,19 @@ class DeliveryRequest(models.Model):
         (VAN_SERVICE_SHIPPING, "Shipping"),
     )
 
+    MANUAL_VEHICLES = (DeliveryDriver.VEHICLE_VAN, DeliveryDriver.VEHICLE_BOAT)
+
+    class QuoteStatus(models.TextChoices):
+        SENT = "sent", "Envoyé"
+        ACCEPTED = "accepted", "Accepté"
+        REFUSED = "refused", "Refusé"
+
     user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="delivery_requests")
+
+    business_company = models.ForeignKey(
+        "users.BusinessCompany", on_delete=models.PROTECT, null=True, blank=True,
+        related_name="deliveries",
+    )
 
     type = models.CharField(max_length=12, choices=TYPE_CHOICES, default=TYPE_PACKAGE)
     status = models.CharField(max_length=20, choices=STATUS_CHOICES, default=STATUS_PENDING)
@@ -226,15 +240,24 @@ class DeliveryRequest(models.Model):
     )
     assigned_by_operator = models.BooleanField(default=False)
 
+    quote_amount = models.PositiveIntegerField(null=True, blank=True)
+    quote_version = models.PositiveIntegerField(default=0)
+    quote_status = models.CharField(max_length=8, choices=QuoteStatus.choices, blank=True)
+    quote_sent_at = models.DateTimeField(null=True, blank=True)
+    quote_answered_at = models.DateTimeField(null=True, blank=True)
+
     operator_note = models.TextField(blank=True, default="")
     operator_handled_at = models.DateTimeField(null=True, blank=True)
 
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
+    @property
+    def requires_manual_quote(self):
+        return self.vehicle_type in self.MANUAL_VEHICLES
+
     def compute_estimated_price(self) -> int:
-        # VAN = devis opérateur
-        if self.vehicle_type == DeliveryDriver.VEHICLE_VAN:
+        if self.requires_manual_quote:
             return 0
 
         # Express (livreur dédié)
@@ -439,3 +462,29 @@ class RestaurantSettlement(models.Model):
     amount = models.PositiveIntegerField()
     order_versions = models.JSONField(default=list)
     created_at = models.DateTimeField(auto_now_add=True)
+
+
+class BusinessHandover(models.Model):
+    delivery = models.OneToOneField(DeliveryRequest, on_delete=models.CASCADE, related_name="handover")
+    digest = models.CharField(max_length=64, blank=True)
+    nonce = models.CharField(max_length=32, blank=True)
+    expires_at = models.DateTimeField(null=True)
+    failed_attempts = models.PositiveSmallIntegerField(default=0)
+    verified_at = models.DateTimeField(null=True)
+    verified_by = models.ForeignKey(DeliveryDriver, on_delete=models.SET_NULL, null=True)
+
+
+class BusinessInvoiceDraft(models.Model):
+    """Frozen monthly breakdown of delivered transport already paid in Be."""
+
+    company = models.ForeignKey(
+        "users.BusinessCompany", on_delete=models.PROTECT, related_name="invoice_drafts",
+    )
+    month = models.DateField()
+    created_at = models.DateTimeField(auto_now_add=True)
+    snapshot = models.JSONField()
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=("company", "month"), name="unique_business_invoice_draft_month"),
+        ]

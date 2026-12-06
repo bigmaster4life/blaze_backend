@@ -139,3 +139,24 @@ class EmailChallenge(models.Model):
 
     class Meta:
         constraints = [models.UniqueConstraint(fields=["phone_number", "purpose"], name="unique_email_challenge")]
+
+
+class BusinessCompany(models.Model):
+    name = models.CharField(max_length=160)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+
+class BusinessMembership(models.Model):
+    class Role(models.TextChoices):
+        ADMIN = "admin", "Administrateur d’entreprise"
+        MEMBER = "member", "Membre"
+
+    company = models.ForeignKey(BusinessCompany, on_delete=models.CASCADE, related_name="memberships")
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="business_memberships")
+    role = models.CharField(max_length=6, choices=Role.choices)
+    active = models.BooleanField(default=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=("company", "user"), name="unique_business_company_member"),
+        ]
